@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Bitcoin controls for the Radxa over SSH."""
+
+import argparse
+import os
+import re
+import shlex
+import sys
+
+from stratum import endpoint
+
+REMOTE_DIR = "/home/radxa/radxa-bitcoin"
+# Use an existing SSH config entry. Never accept unknown keys automatically.
+SSH = [
+    "ssh",
+    "-o",
+    "StrictHostKeyChecking=yes",
+    "-o",
+    "UpdateHostKeys=no",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=6",
+    "-o",
+    "ClearAllForwardings=yes",
+    "-o",
+    "ForwardAgent=no",
+    "-o",
+    "IdentitiesOnly=yes",
+    "-o",
+    "ServerAliveInterval=8",
+    "-o",
+    "ServerAliveCountMax=2",
+]
+
+STATUS = """from telemetry import read_record
+from totals import load_totals
+import signal
+import subprocess
+import sys
+import time
+
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+watch = sys.argv[1] == "watch"
+duration = int(sys.argv[2])
+end = time.monotonic() + duration if duration else float("inf")
+next_status = 0
+was_live = None
+while True:
+    r = read_record()
+    live = bool(r and r["active"])
+    now = time.monotonic()
+    if live != was_live or now >= next_status:
+        lcd = subprocess.run(["systemctl","is-active","radxa-btc-display.service"], capture_output=True, text=True)
+        uptime = int(time.clock_gettime(time.CLOCK_BOOTTIME))
+        print(f"Radxa Cubie A7Z | Bitcoin LCD {lcd.stdout.strip()} | Board uptime {uptime//3600}h {uptime//60%60:02}m {uptime%60:02}s")
+        unit = subprocess.run(["systemctl","show","radxa-btc-miner.service","-p","ActiveState","-p","Result","-p","ExecMainStatus"],capture_output=True,text=True)
+        print("Miner service |"," | ".join(unit.stdout.splitlines()))
+        next_status = now + (60 if live else 10)
+        was_live = live
+    if live:
+        name = f"SOLO | Block {r['height']:,}" if r.get("height") else "POOL"
+        avg = r.get("avg_mh_s", r["hashes"] / max(0.001, r["seconds"]) / 1e6)
+        print(f"{name} | {r['mh_s']:.2f} MH/s | Avg {avg:.2f} MH/s over {r['seconds']:.0f}s | Session {r['hashes']:,} hashes | Accepted {r['accepted']} | Rejected {r['rejected']}")
+    else:
+        print("Waiting for work" if "ActiveState=active" in unit.stdout else "No current work | 0.00 MH/s")
+    counts = r.get("totals") if live else load_totals()
+    if counts is not None:
+        print(f"Saved + live | {counts['hashes']:,} hashes | Accepted {counts['accepted']} | Rejected {counts['rejected']}")
+    if not watch or now >= end:
+        break
+    time.sleep(min(2.0, max(0, end-time.monotonic())))
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    cmds = parser.add_subparsers(dest="cmd", required=True)
+    cmds.add_parser(
+        "status", aliases=["estado"], help="Check the display and live mining data"
+    )
+    watch = cmds.add_parser(
+        "watch", help="Follow live pool counters over one SSH connection"
+    )
+    watch.add_argument(
+        "--seconds",
+        type=int,
+        default=0,
+        help="Stop watching after this many seconds. Default runs until Ctrl+C.",
+    )
+    cmds.add_parser("start", help="Start the configured Bitcoin solo miner")
+    cmds.add_parser("stop", help="Stop the miner, leaving the display on")
+    cmds.add_parser("pruebas", help="Run checks on the board")
+    demo = cmds.add_parser("demo", help="Offline replay of Bitcoin block 1")
+    demo.add_argument("--lanes", type=int, choices=[1, 2, 3], default=3)
+    cmds.add_parser("medir", help="Compare CPU modes and replay genesis")
+    live = cmds.add_parser(
+        "minar", help="Connect to a different Bitcoin Stratum v1 pool"
+    )
+    live.add_argument(
+        "--pool",
+        required=True,
+        help="Full pool URL, preferably stratum+tls",
+    )
+    live.add_argument(
+        "--worker",
+        required=True,
+        help="Worker ID or BTC address required by the pool",
+    )
+    live.add_argument("--cores", type=int, choices=range(1, 9), default=8)
+    live.add_argument("--lanes", type=int, choices=[1, 2, 3], default=3)
+    a = parser.parse_args()
+    if a.cmd == "watch" and a.seconds < 0:
+        parser.error("--seconds must be nonnegative")
+    sub = {
+        "pruebas": ["make", "test"],
+        "demo": ["python3", "-u", "replay.py", "--lanes", str(getattr(a, "lanes", 3))],
+        "medir": ["python3", "-u", "bench.py"],
+    }.get(a.cmd)
+    if a.cmd == "minar":
+        try:
+            endpoint(a.pool)
+        except ValueError:
+            parser.error(
+                "Invalid URL. Use stratum+tls://host:port or stratum+tcp://host:port"
+            )
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", a.worker):
+            parser.error("Invalid worker ID")
+        sub = [
+            "python3",
+            "-u",
+            "stratum.py",
+            "--pool",
+            a.pool,
+            "--worker",
+            a.worker,
+            "--cores",
+            str(a.cores),
+            "--lanes",
+            str(a.lanes),
+        ]
+    if a.cmd in ("start", "stop"):
+        sub = ["sudo", "-n", "systemctl", a.cmd, "radxa-btc-miner.service"]
+    elif a.cmd in ("estado", "status", "watch"):
+        sub = ["python3", "-Bu", "-c", STATUS, a.cmd, str(getattr(a, "seconds", 0))]
+    else:
+        sub = ["flock", "-n", "-F", ".miner.lock"] + sub
+    command = "cd " + shlex.quote(REMOTE_DIR) + " && exec " + shlex.join(sub)
+    tty = "-t" if sys.stdin.isatty() else "-T"
+    host = os.getenv("RADXA_HOST", "radxa")
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_@.-]*", host):
+        parser.error("Use an SSH host alias for RADXA_HOST")
+    os.execvp("ssh", SSH + [tty, host, command])
+
+
+if __name__ == "__main__":
+    main()

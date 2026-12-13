@@ -1,0 +1,20 @@
+[Unit]
+Description=Bitcoin LCD on Radxa Cubie A7Z
+After=local-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=radxa
+SupplementaryGroups=gpio spidev
+WorkingDirectory=/home/radxa/radxa-bitcoin
+ExecStart=/usr/bin/python3 -Bu /home/radxa/radxa-bitcoin/dashboard.py
+Restart=on-failure
+RestartSec=15s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

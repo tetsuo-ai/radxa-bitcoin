@@ -1,0 +1,25 @@
+[Unit]
+Description=Bitcoin solo miner for the Radxa Cubie A7Z
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=radxa
+CPUAffinity=0-5
+WorkingDirectory=/home/radxa/radxa-bitcoin
+Environment=BTC_POOL=stratum+tcp://pool.nerdminer.io:3333
+EnvironmentFile=/home/radxa/.config/radxa-btc/worker.env
+ExecStart=/usr/bin/flock -n -F .miner.lock /usr/bin/python3 -Bu stratum.py --pool ${BTC_POOL} --save-totals --verify-solo --cores 6 --lanes 2 --retries 10
+Restart=on-failure
+RestartSec=30s
+KillSignal=SIGINT
+TimeoutStopSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

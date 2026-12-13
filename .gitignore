@@ -1,0 +1,35 @@
+# Local identity, configuration and saved miner state
+.env
+.env.*
+*.env
+*.env.*
+!worker.env.example
+.config/
+.local/
+.ssh/
+*.key
+*.pem
+*.p12
+id_*
+*.json
+*.log
+.lcd-angle
+.miner.lock
+.tuning/
+reviews/
+
+# Build output, tools, reports and captures
+*.o
+*.so
+*.py[cod]
+__pycache__/
+.venv/
+.ruff_cache/
+.pytest_cache/
+.DS_Store
+*.zip
+*.tar*
+*.mp4
+*.MP4
+*.wav
+*.jpg
