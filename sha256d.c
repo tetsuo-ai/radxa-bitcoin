@@ -1,5 +1,7 @@
 // Bitcoin SHA256d over 80-byte headers, for AArch64 with SHA2.
 // The API uses serialized header bytes, host-order nonces and little-endian targets.
+#define _GNU_SOURCE
+#include <sched.h>
 #include <arm_neon.h>
 #include <stdint.h>
 #include <string.h>
@@ -105,20 +107,76 @@ void digest80(const uint8_t *h,uint8_t *out) {
 // two-way loop. Only full-width ties and rare hits need the scalar path.
 extern void shared_mid(const uint8_t *, State *);
 extern void digest80(const uint8_t *, uint8_t *);
-extern uint32_t first_high2(const State *, const uint8_t *, uint32_t, uint32_t,
-                            uint32_t, const uint32_t *, const State *, const vec *);
+// All arithmetic outside sigma functions is modulo 2^32.
+// For SU0([a,b,c,n], [x,...]) the result is
+// [a+s0(b), b+s0(c), c+s0(n), n+s0(x)]. Solve backwards so these
+// four words equal W16..W19 for every nonce n. The 32 columns of
+// the inverse linear map over GF(2) are s0^-1(1<<i).
+INLINE uint32_t small0(uint32_t x) {
+    return ((x >> 7) | (x << 25)) ^ ((x >> 18) | (x << 14)) ^ (x >> 3);
+}
+INLINE uint32_t small1(uint32_t x) {
+    return ((x >> 17) | (x << 15)) ^ ((x >> 19) | (x << 13)) ^ (x >> 10);
+}
+static uint32_t inverse0(uint32_t y) {
+    static const uint32_t cols[32] = {
+        0x185744e9u, 0x30ae89d2u, 0x615d13a4u, 0xdaed63a1u,
+        0x9cd03a8eu, 0x08fdcc39u, 0x11fb9872u, 0x23f730e4u,
+        0x5fb92521u, 0xbf724a42u, 0x57ee6948u, 0xafdcd290u,
+        0x76b358ecu, 0xf531f531u, 0xc36917aeu, 0xb78f9679u,
+        0x4615d13eu, 0x947ce695u, 0x19a4740fu, 0x2b1facf7u,
+        0x4e681d07u, 0x84877ee7u, 0x385344ebu, 0x70a689d6u,
+        0xf91a5745u, 0xc36917afu, 0xb78f967bu, 0x4615d13au,
+        0x8c2ba274u, 0x290afdcdu, 0x4a42bf73u, 0x94857ee6u,
+    };
+    uint32_t x = 0;
+    while (y) {
+        x ^= cols[__builtin_ctz(y)];
+        y &= y - 1;
+    }
+    return x;
+}
+typedef struct {
+    State mid, round4;
+    vec schedule, next, bias, late, wk4, wk12;
+} Seeds;
+_Static_assert(sizeof(Seeds)==160, "assembly layout");
+typedef uint32_t PairScan(const Seeds *, const uint8_t *, uint32_t, uint32_t,
+                          uint32_t, const uint32_t *, const State *, const vec *);
+extern PairScan first_high2, first_high2_big;
 uint32_t scan2(const uint8_t *header,uint32_t first,uint32_t count,const uint8_t *target){
     static const vec pads[3]={{0x80000000,0,0,0},{0,0,0,640},{0,0,0,256}};
     uint32_t t[8],off=0;
-    State seed[2];
+    Seeds seed;
     memcpy(t,target,32);
-    shared_mid(header,seed);
+    shared_mid(header,&seed.mid);
     // Only round 3 sees W3. Its contribution to A and E is additive.
     vec first4=vsetq_lane_u32(0,words(header+64),3)+vld1q_u32(k);
-    seed[1].a=vsha256hq_u32(seed[0].a,seed[0].b,first4);
-    seed[1].b=vsha256h2q_u32(seed[0].b,seed[0].a,first4);
+    seed.round4.a=vsha256hq_u32(seed.mid.a,seed.mid.b,first4);
+    seed.round4.b=vsha256h2q_u32(seed.mid.b,seed.mid.a,first4);
+    vec tail=words(header+64);
+    uint32_t w16=tail[0]+small0(tail[1]);
+    uint32_t w17=tail[1]+small0(tail[2])+small1(640);
+    uint32_t c=tail[2]+small1(w16);
+    uint32_t b=w17-small0(c);
+    seed.schedule=(vec){w16-small0(b),b,c,0};
+    seed.next=(vec){inverse0(small0(0x80000000u)+small1(w17)),0,0,0};
+    // A7Z Linux numbers the six A55s first. Both schedules compute
+    // exactly the same digest, even if an unpinned caller migrates.
+    PairScan *scan = first_high2;
+    if ((unsigned)sched_getcpu() >= 6) {
+        scan = first_high2_big;
+        // Pre-apply SU0 to W12..15, giving [0,0,x,640+y]. SU1 for
+        // W20..23 also reads W13..15. Subtract the same offsets from
+        // W5 and W6 there, so they cancel before W22 feeds W24.
+        uint32_t x=small0(640), y=small0(w16);
+        seed.bias=(vec){0x80000000u,0u-x,0u-y,0};
+        seed.late=(vec){0,0,x,640+y};
+        seed.wk4=pads[0]+vld1q_u32(k+4);
+        seed.wk12=pads[1]+vld1q_u32(k+12);
+    }
     while (off<count) {
-        off+=first_high2(seed,header,first+off,count-off,t[7],k,&iv,pads);
+        off+=scan(&seed,header,first+off,count-off,t[7],k,&iv,pads);
         if (off==count) break;
         uint8_t candidate[80];
         uint32_t n=first+off,a[8];

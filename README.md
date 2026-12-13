@@ -13,6 +13,8 @@ A 1 GB ARM board, a copper heat sink and a 128 × 128 LCD. The board receives re
 
 The service uses CPUs 0–5 and two candidates per worker. That is a starting configuration for this board. Sustained throughput depends on cooling, CPU clocks and other work running on the device.
 
+[The two-lane SHA256d implementation](KERNEL.md) explains the ARM instructions, measurements and correctness tests. The miner logs a network candidate separately from an ordinary share, including the header, hash and pool response when available. Confirm that hash on the Bitcoin chain before counting a reward.
+
 ## Build and test
 
 Use an A7Z running 64-bit Linux with ARM SHA2 instructions, Python 3.9 or later, GCC, GNU Make, util-linux and systemd. The engine expects both `cpul_thermal_zone` and `cpub_thermal_zone` in Linux sysfs. The LCD is optional.

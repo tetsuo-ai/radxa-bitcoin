@@ -70,7 +70,8 @@ class Job:
         raw = octets(prev, 32)
         raw = b"".join(raw[k : k + 4][::-1] for k in range(0, 32, 4))
         word(ntime)
-        compact_target(word(bits))
+        if compact_target(word(bits)) > DIFF1:
+            raise ValueError("nBits exceeds Bitcoin mainnet proof-of-work limit")
         return cls(
             jid,
             word(version),
@@ -89,7 +90,12 @@ class Job:
     def prefix(self, extra2):
         if len(extra2) != self.size:
             raise ValueError("bad extranonce2 size")
-        root = dsha(self.cb1 + self.enonce1 + extra2 + self.cb2)
+        coinbase = self.cb1 + self.enonce1 + extra2 + self.cb2
+        # Merkle branches use the txid. Accept a stripped, single-input
+        # coinbase only, so a witness marker cannot produce a wtxid here.
+        if coinbase[4:5] != b"\x01":
+            raise ValueError("expected stripped single-input coinbase")
+        root = dsha(coinbase)
         for branch in self.branches:
             root = dsha(root + branch)
         return (

@@ -13,6 +13,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 from engine import (
     DIFF1,
@@ -55,14 +56,6 @@ def endpoint(url):
     return u
 
 
-class JobToken(threading.Event):
-    """Cancel scanning immediately, retaining eligibility until a clean job."""
-
-    def __init__(self, epoch):
-        super().__init__()
-        self.epoch = epoch
-
-
 class Session:
     def __init__(
         self,
@@ -86,7 +79,10 @@ class Session:
         self.final_request = None
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
-        self.epoch = 0
+        # Only the newest generation of each job ID may submit. Workers
+        # keep their token alive during the last scan even after cancellation.
+        self.eligible = WeakValueDictionary()
+        self.block_requests = {}
         self.next_extra = None
         self.counters = {}
         self.stop = threading.Event()
@@ -130,26 +126,44 @@ class Session:
             self.write(dict(id=request, method=method, params=params))
 
     def submit(self, job, extra2, nonce, cancel):
+        # Classify even a hit that raced a clean job or a disconnect.
+        # Log only the header and hash, never worker or pool credentials.
+        header = job.prefix(extra2) + nonce_bytes(nonce)
+        digest = dsha(header)
+        block_id = None
+        if not self.replay and int.from_bytes(digest, "little") <= compact_target(
+            job.bits
+        ):
+            block_id = digest[::-1].hex()
+            print(f"Network candidate {block_id} | header {header.hex()}", flush=True)
+
         with self.write_lock:
             with self.lock:
-                if self.stop.is_set() or (
-                    cancel.is_set()
-                    and (
-                        getattr(cancel, "epoch", None) != self.epoch
-                        or self.latest is None
-                        or job.name == self.latest.name
-                    )
-                ):
+                if self.stop.is_set() or self.eligible.get(job.name) is not cancel:
+                    if block_id:
+                        print(
+                            f"Network candidate {block_id} | work invalidated before submission",
+                            flush=True,
+                        )
                     return True
-                if len(self.pending) >= 64:
+                # One reserved slot. A backlog of ordinary shares must not
+                # tear down a connection while a candidate awaits its ACK.
+                if len(self.pending) >= 64 and not block_id and self.block_requests:
+                    return False
+                if len(self.pending) >= (65 if block_id else 64):
+                    if block_id:
+                        print(
+                            f"Network candidate {block_id} | submission queue full",
+                            flush=True,
+                        )
                     raise ConnectionError("too many unacknowledged submissions")
                 self.last_request += 1
                 rid = self.last_request
                 final = self.replay and (
-                    self.replay_hash is None
-                    or dsha(job.prefix(extra2) + nonce_bytes(nonce))[::-1].hex()
-                    == self.replay_hash
+                    self.replay_hash is None or digest[::-1].hex() == self.replay_hash
                 )
+                if block_id:
+                    self.block_requests[rid] = block_id
                 if final:
                     self.final_request = rid
                 self.pending.add(rid)
@@ -239,29 +253,30 @@ class Session:
             self.stop.set()
             self.disconnect()
 
-    def dispatch(self):
+    def dispatch(self, reset=False):
         if not self.authorized or self.extra is None or self.early is None:
             return
         params, target = self.early
         job = Job.parse(params, self.extra, self.size, target)
         self.early = None
-        if self.latest == job:
+        if not reset and self.latest == job:
             return
         with self.lock:
             if (
-                job.clean
+                reset
+                or job.clean
                 or self.latest is None
                 or job.previous != self.latest.previous
                 or job.enonce1 != self.latest.enonce1
                 or job.size != self.latest.size
-                or job.name == self.latest.name
             ):
-                self.epoch += 1
+                self.eligible.clear()
             self.latest = job
             self.job_cancel.set()
             if self.future:
                 self.future.cancel()
-            self.job_cancel = JobToken(self.epoch)
+            self.job_cancel = threading.Event()
+            self.eligible[job.name] = self.job_cancel
             self.future = self.pool.submit(self.compute, job, self.job_cancel)
         if not self.payout_script:
             print("New work received", flush=True)
@@ -285,12 +300,12 @@ class Session:
                 raise PoolError("invalid extranonce")
             self.next_extra = octets(params[0]), params[1]
         elif method == "mining.notify":
-            if self.next_extra is not None:
+            reset = self.next_extra is not None
+            if reset:
                 self.extra, self.size = self.next_extra
                 self.next_extra = None
-                self.latest = None
             self.early = (params, self.target)
-            self.dispatch()
+            self.dispatch(reset)
         elif method == "client.get_version":
             with self.write_lock:
                 self.write(dict(id=rid, result="RadxaBTC/1.0", error=None))
@@ -319,12 +334,22 @@ class Session:
                 if rid not in self.pending:
                     return
                 self.pending.remove(rid)
+                block_id = self.block_requests.pop(rid, None)
                 if msg.get("result") is True and not msg.get("error"):
                     self.accepted += 1
                     print("Share accepted", flush=True)
+                    if block_id:
+                        print(
+                            f"Network candidate {block_id} | pool ACK, chain confirmation required",
+                            flush=True,
+                        )
                 else:
                     self.rejected += 1
                     print("Share rejected", flush=True)
+                    if block_id:
+                        print(
+                            f"Network candidate {block_id} | pool rejected", flush=True
+                        )
                 if self.replay and rid == self.final_request:
                     self.stop.set()
             # Record the ACK even if the pool closes before our next rate sample.
@@ -351,6 +376,12 @@ class Session:
                 self.stop.set()
                 self.job_cancel.set()
                 self.disconnect()
+                with self.lock:
+                    for block_id in self.block_requests.values():
+                        print(
+                            f"Network candidate {block_id} | no pool ACK, delivery unknown",
+                            flush=True,
+                        )
         if self.problem:
             raise self.problem
 
